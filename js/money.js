@@ -180,13 +180,14 @@ function openSettings(){
 // Unlike fetchRate(), this never guesses: a date/currency it can't resolve is
 // reported back as unresolved rather than silently priced with a fallback
 // number, which is the exact failure mode this whole fix exists to get away
-// from. Frankfurter's dated v1 endpoint only covers ECB currencies (not PEN);
-// its v2 endpoint documents broader provider coverage including PEN, but that
-// host was unreachable from this session to verify the exact query shape —
-// sanity-check the first real result here against what you remember paying
-// before trusting the rest.
+// from. Frankfurter's dated endpoint has no PEN data at all (confirmed live —
+// it isn't an ECB currency), so PEN is routed through Peru's own central
+// bank (BCRP) instead, cross-converted through Frankfurter's historical
+// USD/EUR rate for the same date. Other currencies still go through
+// Frankfurter directly.
 function fetchHistoricalRate(currency, dateStr, cb){
   if(currency === 'EUR'){ cb(1); return; }
+  if(currency === 'PEN'){ fetchHistoricalPenRate(dateStr, cb); return; }
   fetch('https://api.frankfurter.dev/v1/'+dateStr+'?from='+currency+'&to=EUR')
     .then(function(r){ return r.json(); })
     .then(function(data){
@@ -195,6 +196,67 @@ function fetchHistoricalRate(currency, dateStr, cb){
       fetchHistoricalRateV2(currency, dateStr, cb);
     })
     .catch(function(){ fetchHistoricalRateV2(currency, dateStr, cb); });
+}
+
+// BCRP's own backend sometimes appends an HTML debug notice after the JSON
+// body (a PHP notice from their get_browser() call — unrelated to our
+// request, happens intermittently regardless of what's sent). Scan for the
+// matching close-brace of the top-level object instead of parsing the whole
+// response, so that trailing junk never breaks this.
+function extractJsonObject(text){
+  var start = text.indexOf('{');
+  if(start < 0) return null;
+  var depth = 0, inStr = false, esc = false;
+  for(var i = start; i < text.length; i++){
+    var c = text[i];
+    if(esc){ esc = false; continue; }
+    if(c === '\\'){ esc = true; continue; }
+    if(c === '"'){ inStr = !inStr; continue; }
+    if(inStr) continue;
+    if(c === '{') depth++;
+    else if(c === '}'){ depth--; if(depth === 0) return text.slice(start, i+1); }
+  }
+  return null;
+}
+
+// BCRP ("Tipo de cambio - TC Interbancario") publishes no rate on
+// weekends/holidays, so this asks for an 8-day trailing window and takes the
+// last entry — the most recent trading day at or before dateStr, same
+// convention Frankfurter itself uses for non-trading dates.
+function fetchBcrpSoles(seriesCode, dateStr, cb){
+  var end = new Date(dateStr+'T12:00:00');
+  var start = new Date(end.getTime() - 8*86400000);
+  function fmt(d){ return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate()); }
+  fetch('https://estadisticas.bcrp.gob.pe/estadisticas/series/api/'+seriesCode+'/json/'+fmt(start)+'/'+fmt(end)+'/esp')
+    .then(function(r){ return r.text(); })
+    .then(function(text){
+      var json = extractJsonObject(text);
+      var data = json ? JSON.parse(json) : null;
+      var periods = (data && data.periods) || [];
+      // BCRP lists a holiday's date with a literal "n.d." placeholder rather
+      // than omitting it, so the true latest trading day isn't always the
+      // last array entry — walk back to the last one that actually parses.
+      for(var i = periods.length - 1; i >= 0; i--){
+        var v = parseFloat(periods[i].values[0]);
+        if(v > 0){ cb(v); return; }
+      }
+      cb(null);
+    })
+    .catch(function(){ cb(null); });
+}
+
+function fetchHistoricalPenRate(dateStr, cb){
+  Promise.all([
+    new Promise(function(res){ fetchBcrpSoles('PD04637PD', dateStr, res); }), // interbancario compra
+    new Promise(function(res){ fetchBcrpSoles('PD04638PD', dateStr, res); }), // interbancario venta
+    fetch('https://api.frankfurter.dev/v1/'+dateStr+'?from=USD&to=EUR').then(function(r){ return r.json(); }).catch(function(){ return null; })
+  ]).then(function(results){
+    var compra = results[0], venta = results[1];
+    var eurPerUsd = results[2] && results[2].rates && results[2].rates.EUR;
+    if(!compra || !venta || !eurPerUsd){ cb(null); return; }
+    var penPerUsd = (compra + venta) / 2;
+    cb(eurPerUsd / penPerUsd);
+  }).catch(function(){ cb(null); });
 }
 
 function fetchHistoricalRateV2(currency, dateStr, cb){
@@ -209,18 +271,30 @@ function fetchHistoricalRateV2(currency, dateStr, cb){
 
 var _currencyFixResults = [];
 
+// Exact lockedRate values ever hardcoded as a fallback for a currency.
+// A record whose rate matches one of these definitely went through the
+// broken path and needs fixing. Anything else is left alone — some PEN
+// expenses were entered through a different system (confirmed: several of
+// them have real, varying rates that this app's own code could never have
+// produced for PEN, since neither live source here has ever covered it), and
+// overwriting an already-correct number with a generic market rate would be
+// a regression, not a fix.
+var KNOWN_STALE_RATES = { PEN: [0.232, 0.236] };
+
 // One-time catch-up for a currency whose rate was wrong for a while before it
 // got a live source (see the RATE_FALLBACK comment above — PEN is the first
-// case of this). Looks up each stored expense/fixed-expense in that currency
-// against the rate on ITS OWN date, previews every result (and flags any it
-// couldn't resolve), and writes nothing until confirmed.
+// case of this). Looks up each stored expense/fixed-expense that still has
+// one of the known-stale rates against the rate on ITS OWN date, previews
+// every result (and flags any it couldn't resolve), and writes nothing until
+// confirmed.
 function auditCurrencyFix(currency){
-  var exps = Object.values(MS.expenses).filter(function(ex){ return ex.originalCurrency === currency; });
-  var fixed = Object.values(MS.fixedExpenses).filter(function(fx){ return fx.fixedType === 'hard' && fx.originalCurrency === currency; });
+  var staleValues = KNOWN_STALE_RATES[currency] || [];
+  var exps = Object.values(MS.expenses).filter(function(ex){ return ex.originalCurrency === currency && staleValues.indexOf(ex.lockedRate) >= 0; });
+  var fixed = Object.values(MS.fixedExpenses).filter(function(fx){ return fx.fixedType === 'hard' && fx.originalCurrency === currency && staleValues.indexOf(fx.lockedRate) >= 0; });
   var all = exps.concat(fixed);
   if(!all.length){
     openModal('<div class="mhandle"></div><div class="mtitle">Fix '+currency+' exchange rates</div>'+
-      '<div style="font-size:12px;color:var(--muted);padding:10px 0 4px">No '+currency+' records found.</div>');
+      '<div style="font-size:12px;color:var(--muted);padding:10px 0 4px">No '+currency+' records with a known-stale rate found.</div>');
     return;
   }
   openModal('<div class="mhandle"></div><div class="mtitle">Fix '+currency+' exchange rates</div>'+
