@@ -144,51 +144,101 @@ function openSettings(){
   );
 }
 
+// Rate for one specific past date — used by the catch-up fix below so an old
+// record gets the rate that actually applied on ITS date, not today's.
+// Unlike fetchRate(), this never guesses: a date/currency it can't resolve is
+// reported back as unresolved rather than silently priced with a fallback
+// number, which is the exact failure mode this whole fix exists to get away
+// from. Frankfurter's dated v1 endpoint only covers ECB currencies (not PEN);
+// its v2 endpoint documents broader provider coverage including PEN, but that
+// host was unreachable from this session to verify the exact query shape —
+// sanity-check the first real result here against what you remember paying
+// before trusting the rest.
+function fetchHistoricalRate(currency, dateStr, cb){
+  if(currency === 'EUR'){ cb(1); return; }
+  fetch('https://api.frankfurter.dev/v1/'+dateStr+'?from='+currency+'&to=EUR')
+    .then(function(r){ return r.json(); })
+    .then(function(data){
+      var rate = data.rates && data.rates.EUR ? data.rates.EUR : null;
+      if(rate && rate > 0){ cb(rate); return; }
+      fetchHistoricalRateV2(currency, dateStr, cb);
+    })
+    .catch(function(){ fetchHistoricalRateV2(currency, dateStr, cb); });
+}
+
+function fetchHistoricalRateV2(currency, dateStr, cb){
+  fetch('https://api.frankfurter.dev/v2/rates?date='+dateStr+'&base='+currency+'&symbols=EUR')
+    .then(function(r){ return r.json(); })
+    .then(function(data){
+      var rate = data.rates && data.rates.EUR ? data.rates.EUR : null;
+      cb(rate && rate > 0 ? rate : null);
+    })
+    .catch(function(){ cb(null); });
+}
+
+var _currencyFixResults = [];
+
 // One-time catch-up for a currency whose rate was wrong for a while before it
 // got a live source (see the RATE_FALLBACK comment above — PEN is the first
-// case of this). Recomputes every stored expense/fixed-expense in that
-// currency using today's live rate; always previews the change and asks
-// before writing anything. Note this reprices every matching record off
-// *today's* rate, not the rate on each one's own date — fine for correcting a
-// badly-wrong static number, but it will shift the EUR total for old entries
-// a little even where the original rate was already close.
+// case of this). Looks up each stored expense/fixed-expense in that currency
+// against the rate on ITS OWN date, previews every result (and flags any it
+// couldn't resolve), and writes nothing until confirmed.
 function auditCurrencyFix(currency){
-  fetchRate(currency, function(liveRate){
-    var exps = Object.values(MS.expenses).filter(function(ex){ return ex.originalCurrency === currency; });
-    var fixed = Object.values(MS.fixedExpenses).filter(function(fx){ return fx.fixedType === 'hard' && fx.originalCurrency === currency; });
-    var count = exps.length + fixed.length;
-    if(!count){
-      openModal('<div class="mhandle"></div><div class="mtitle">Fix '+currency+' exchange rates</div>'+
-        '<div style="font-size:12px;color:var(--muted);padding:10px 0 4px">No '+currency+' records found.</div>');
-      return;
-    }
-    var oldTotal = exps.reduce(function(s,ex){ return s+(ex.eurAmount||0); },0) +
-      fixed.reduce(function(s,fx){ return s+(fx.amount||0); },0);
-    var newTotal = exps.reduce(function(s,ex){ return s+Math.round((ex.originalAmount||0)*liveRate*100)/100; },0) +
-      fixed.reduce(function(s,fx){ return s+Math.round((fx.originalAmount||0)*liveRate*100)/100; },0);
+  var exps = Object.values(MS.expenses).filter(function(ex){ return ex.originalCurrency === currency; });
+  var fixed = Object.values(MS.fixedExpenses).filter(function(fx){ return fx.fixedType === 'hard' && fx.originalCurrency === currency; });
+  var all = exps.concat(fixed);
+  if(!all.length){
     openModal('<div class="mhandle"></div><div class="mtitle">Fix '+currency+' exchange rates</div>'+
-      '<div style="font-size:12px;color:var(--muted);line-height:1.7;padding:4px 0 14px">'+
-      'Found '+count+' record'+(count===1?'':'s')+' in '+currency+'.<br>'+
-      'Today&rsquo;s live rate: 1 '+currency+' = €'+liveRate.toFixed(5)+'.<br>'+
-      'EUR total: €'+oldTotal.toFixed(2)+' &rarr; €'+newTotal.toFixed(2)+'.<br>'+
-      'This reprices every one of them off today&rsquo;s rate, not the rate on its own date.'+
-      '</div>'+
-      '<button class="btn-pri" onclick="applyCurrencyFix(\''+currency+'\','+liveRate+')">Update '+count+' record'+(count===1?'':'s')+'</button>'
-    );
+      '<div style="font-size:12px;color:var(--muted);padding:10px 0 4px">No '+currency+' records found.</div>');
+    return;
+  }
+  openModal('<div class="mhandle"></div><div class="mtitle">Fix '+currency+' exchange rates</div>'+
+    '<div style="font-size:12px;color:var(--muted);padding:10px 0 4px">Looking up the rate for each of '+all.length+' record'+(all.length===1?'':'s')+' on its own date&hellip;</div>');
+  var pending = all.length;
+  var results = [];
+  all.forEach(function(rec){
+    var dateStr = rec.date || rec.startDate || td();
+    fetchHistoricalRate(currency, dateStr, function(rate){
+      results.push({ rec: rec, dateStr: dateStr, rate: rate });
+      pending--;
+      if(pending === 0) showCurrencyFixPreview(currency, results);
+    });
   });
 }
 
-function applyCurrencyFix(currency, liveRate){
-  Object.values(MS.expenses).forEach(function(ex){
-    if(ex.originalCurrency !== currency) return;
-    ex.eurAmount = Math.round((ex.originalAmount||0)*liveRate*100)/100;
-    ex.lockedRate = liveRate;
-    persistExpense(ex.id);
-  });
-  Object.values(MS.fixedExpenses).forEach(function(fx){
-    if(fx.fixedType !== 'hard' || fx.originalCurrency !== currency) return;
-    fx.amount = Math.round((fx.originalAmount||0)*liveRate*100)/100;
-    fx.lockedRate = liveRate;
+function showCurrencyFixPreview(currency, results){
+  var ok = results.filter(function(r){ return r.rate; });
+  var failed = results.filter(function(r){ return !r.rate; });
+  var oldTotal = ok.reduce(function(s,r){ return s+(r.rec.eurAmount!==undefined?r.rec.eurAmount:r.rec.amount||0); },0);
+  var newTotal = ok.reduce(function(s,r){ return s+Math.round((r.rec.originalAmount||0)*r.rate*100)/100; },0);
+  var rows = ok.slice(0,8).map(function(r){
+    var oldAmt = r.rec.eurAmount!==undefined ? r.rec.eurAmount : (r.rec.amount||0);
+    var newAmt = Math.round((r.rec.originalAmount||0)*r.rate*100)/100;
+    return '<div style="font-size:11px;color:var(--muted);padding:2px 0">'+e(r.dateStr)+' &middot; '+e(r.rec.title||r.rec.name||currency)+
+      ' &middot; 1 '+currency+'=€'+r.rate.toFixed(5)+' &middot; €'+oldAmt.toFixed(2)+' &rarr; €'+newAmt.toFixed(2)+'</div>';
+  }).join('');
+  _currencyFixResults = results;
+  openModal('<div class="mhandle"></div><div class="mtitle">Fix '+currency+' exchange rates</div>'+
+    '<div style="font-size:12px;color:var(--muted);line-height:1.7;padding:4px 0 10px">'+
+    'Each record repriced using the rate on its own date, not today&rsquo;s.<br>'+
+    ok.length+' resolved, '+failed.length+' could not be resolved and will be left untouched.<br>'+
+    (ok.length ? 'EUR total (resolved only): €'+oldTotal.toFixed(2)+' &rarr; €'+newTotal.toFixed(2)+'.' : '')+
+    '</div>'+
+    (rows ? '<div style="max-height:160px;overflow:auto;border:1px solid var(--sand);border-radius:8px;padding:6px 8px;margin-bottom:12px">'+rows+
+      (ok.length>8?'<div style="font-size:11px;color:var(--muted)">+'+(ok.length-8)+' more</div>':'')+'</div>' : '')+
+    (failed.length ? '<div style="font-size:11px;color:var(--coral);margin-bottom:12px">No rate found for: '+failed.map(function(r){return e(r.dateStr);}).join(', ')+'</div>' : '')+
+    (ok.length ? '<button class="btn-pri" onclick="applyCurrencyFixResults(\''+currency+'\')">Update '+ok.length+' record'+(ok.length===1?'':'s')+'</button>' : '')
+  );
+}
+
+function applyCurrencyFixResults(currency){
+  _currencyFixResults.forEach(function(r){
+    if(!r.rate) return;
+    var rec = r.rec;
+    var newAmt = Math.round((rec.originalAmount||0)*r.rate*100)/100;
+    rec.lockedRate = r.rate;
+    if(rec.eurAmount!==undefined){ rec.eurAmount = newAmt; persistExpense(rec.id); }
+    else { rec.amount = newAmt; }
   });
   persistMoney();
   closeModal();
