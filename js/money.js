@@ -169,9 +169,62 @@ function openSettings(){
   openModal('<div class="mhandle"></div><div class="mtitle">Settings</div>'+
     '<div class="alist">'+
     '<div class="aitem" onclick="exportBackup()"><div class="aicon" style="background:rgba(10,122,136,0.08);color:#0A7A88">⬇️</div>Download backup JSON</div>'+
+    '<div class="aitem" onclick="auditCurrencyFix(\'PEN\')"><div class="aicon" style="background:rgba(201,138,16,0.08);color:var(--amber)">💱</div>Fix PEN exchange rates</div>'+
     '</div>'+
     '<div style="font-size:11px;color:var(--muted);line-height:1.6;margin-top:12px">Your data is automatically backed up in Firebase.</div>'
   );
+}
+
+// One-time catch-up for a currency whose rate was wrong for a while before it
+// got a live source (see the RATE_FALLBACK comment above — PEN is the first
+// case of this). Recomputes every stored expense/fixed-expense in that
+// currency using today's live rate; always previews the change and asks
+// before writing anything. Note this reprices every matching record off
+// *today's* rate, not the rate on each one's own date — fine for correcting a
+// badly-wrong static number, but it will shift the EUR total for old entries
+// a little even where the original rate was already close.
+function auditCurrencyFix(currency){
+  fetchRate(currency, function(liveRate){
+    var exps = Object.values(MS.expenses).filter(function(ex){ return ex.originalCurrency === currency; });
+    var fixed = Object.values(MS.fixedExpenses).filter(function(fx){ return fx.fixedType === 'hard' && fx.originalCurrency === currency; });
+    var count = exps.length + fixed.length;
+    if(!count){
+      openModal('<div class="mhandle"></div><div class="mtitle">Fix '+currency+' exchange rates</div>'+
+        '<div style="font-size:12px;color:var(--muted);padding:10px 0 4px">No '+currency+' records found.</div>');
+      return;
+    }
+    var oldTotal = exps.reduce(function(s,ex){ return s+(ex.eurAmount||0); },0) +
+      fixed.reduce(function(s,fx){ return s+(fx.amount||0); },0);
+    var newTotal = exps.reduce(function(s,ex){ return s+Math.round((ex.originalAmount||0)*liveRate*100)/100; },0) +
+      fixed.reduce(function(s,fx){ return s+Math.round((fx.originalAmount||0)*liveRate*100)/100; },0);
+    openModal('<div class="mhandle"></div><div class="mtitle">Fix '+currency+' exchange rates</div>'+
+      '<div style="font-size:12px;color:var(--muted);line-height:1.7;padding:4px 0 14px">'+
+      'Found '+count+' record'+(count===1?'':'s')+' in '+currency+'.<br>'+
+      'Today&rsquo;s live rate: 1 '+currency+' = €'+liveRate.toFixed(5)+'.<br>'+
+      'EUR total: €'+oldTotal.toFixed(2)+' &rarr; €'+newTotal.toFixed(2)+'.<br>'+
+      'This reprices every one of them off today&rsquo;s rate, not the rate on its own date.'+
+      '</div>'+
+      '<button class="btn-pri" onclick="applyCurrencyFix(\''+currency+'\','+liveRate+')">Update '+count+' record'+(count===1?'':'s')+'</button>'
+    );
+  });
+}
+
+function applyCurrencyFix(currency, liveRate){
+  Object.values(MS.expenses).forEach(function(ex){
+    if(ex.originalCurrency !== currency) return;
+    ex.eurAmount = Math.round((ex.originalAmount||0)*liveRate*100)/100;
+    ex.lockedRate = liveRate;
+    persistExpense(ex.id);
+  });
+  Object.values(MS.fixedExpenses).forEach(function(fx){
+    if(fx.fixedType !== 'hard' || fx.originalCurrency !== currency) return;
+    fx.amount = Math.round((fx.originalAmount||0)*liveRate*100)/100;
+    fx.lockedRate = liveRate;
+  });
+  persistMoney();
+  closeModal();
+  renderMoney();
+  renderInsights();
 }
 
 function setActiveTrip(id){ MS.activeTripId = id; renderMoney(); }
@@ -540,16 +593,13 @@ function submitExpense(){
 
 // ── EXCHANGE RATES ───────────────────────────────────────
 var rateCache = {};
-// Fallback rates: EUR per 1 unit of foreign currency (updated July 2026)
-// Used when Frankfurter is offline OR for currencies Frankfurter does not cover
-// (AED, VND, TWD, CNY, PEN, KWD, BHD, SAR, QAR, COP, CLP, MNT, RUB, GEL)
-// Used only when the live feed cannot be reached, and permanently for the
-// currencies the ECB does not publish. Values below refreshed 2026-08-13 against
-// the live feed dated 2026-08-12.
-//
-// Entries marked "unverified" have no live source anywhere in the app, so they
-// drift silently and can only be corrected by hand. Check them before trusting a
-// conversion in one of those currencies.
+// Last-resort rates: EUR per 1 unit of foreign currency. Frankfurter (ECB) only
+// republishes ~30-40 currencies; anything outside that used to land here
+// permanently and drift for months uninspected (this is how PEN went wrong —
+// it has no ECB rate, so every PEN expense was silently priced off a number
+// last touched 2026-08-13). fetchRate() now tries a second live source
+// (open.er-api.com, below) for exactly those currencies before ever reaching
+// this table — it's only hit if BOTH live calls fail, i.e. genuinely offline.
 var RATE_FALLBACK = {
   USD:0.8662,   GBP:1.1715,   JPY:0.005445, KRW:0.000611,
   CNY:0.1285,   MXN:0.05077,  CAD:0.6220,   AUD:0.6125,
@@ -571,6 +621,32 @@ var RATE_FALLBACK = {
 // derived from the live USD rate rather than sitting in the table going stale.
 // Values are units of the currency per 1 USD.
 var USD_PEGS = { AED:3.6725, SAR:3.75, QAR:3.64, BHD:0.376 };
+
+// Second live source, used for whatever Frankfurter doesn't cover (PEN, VND,
+// TWD, KWD, BHD, MNT, GEL, COP, CLP, ...). Keyless, ~160 currencies, updated
+// daily. One request returns every currency, so it's fetched once per session
+// and reused rather than refetched per currency.
+var erApiRates = null;
+var erApiFetchedAt = 0;
+function fetchErApiRate(currency, cb){
+  var FRESH_MS = 6 * 60 * 60 * 1000;
+  if(erApiRates && (Date.now() - erApiFetchedAt) < FRESH_MS){
+    var cached = erApiRates[currency];
+    cb(cached ? 1/cached : null);
+    return;
+  }
+  fetch('https://open.er-api.com/v6/latest/EUR')
+    .then(function(r){ return r.json(); })
+    .then(function(data){
+      if(data.result !== 'success' || !data.rates){ cb(null); return; }
+      erApiRates = data.rates;
+      erApiFetchedAt = Date.now();
+      var rate = erApiRates[currency];
+      cb(rate ? 1/rate : null);
+    })
+    .catch(function(){ cb(null); });
+}
+
 function fetchRate(currency, cb){
   if(currency==='EUR'){ cb(1); return; }
   if(rateCache[currency]){ cb(rateCache[currency]); return; }
@@ -585,14 +661,20 @@ function fetchRate(currency, cb){
     });
     return;
   }
+  function tryErApi(){
+    fetchErApiRate(currency, function(r2){
+      if(r2 && r2 > 0){ rateCache[currency] = r2; cb(r2); }
+      else cb(RATE_FALLBACK[currency] || 1);
+    });
+  }
   fetch('https://api.frankfurter.dev/v1/latest?from='+currency+'&to=EUR')
     .then(function(r){ return r.json(); })
     .then(function(data){
       var rate = data.rates && data.rates.EUR ? data.rates.EUR : null;
       if(rate && rate > 0){ rateCache[currency] = rate; cb(rate); }
-      else { cb(RATE_FALLBACK[currency] || 1); }
+      else { tryErApi(); }
     })
-    .catch(function(){ cb(RATE_FALLBACK[currency] || 1); });
+    .catch(tryErApi);
 }
 
 // ── TRIP MANAGEMENT ──────────────────────────────────────
@@ -1150,35 +1232,37 @@ function getConvCurrencies(){
 }
 
 function fetchConvRates(){
-  // Seed with fallback rates for currencies Frankfurter doesn't cover (VND, IDR, etc.)
+  // Seed with the last-resort table in case both live sources below fail.
   // RATE_FALLBACK stores EUR-per-unit, converter needs units-per-EUR, so invert.
   Object.keys(RATE_FALLBACK).forEach(function(c){
     if(!convRates[c]) convRates[c] = 1 / RATE_FALLBACK[c];
   });
   convRates['EUR'] = 1;
+  function finish(){
+    // Sync rateCache (EUR-per-unit) so expense recorder uses the same fresh rates
+    Object.keys(convRates).forEach(function(c){
+      if(c !== 'EUR' && convRates[c]) rateCache[c] = 1 / convRates[c];
+    });
+    convRatesFetched = true;
+    recalcConv();
+    renderConverter();
+  }
   fetch('https://api.frankfurter.dev/v1/latest?base=EUR')
     .then(function(r){ return r.json(); })
-    .then(function(data){
-      var fresh = data.rates || {};
-      Object.keys(fresh).forEach(function(c){ convRates[c] = fresh[c]; });
-      convRates['EUR'] = 1;
-      // Sync rateCache (EUR-per-unit) so expense recorder uses the same fresh rates
-      Object.keys(convRates).forEach(function(c){
-        if(c !== 'EUR' && convRates[c]) rateCache[c] = 1 / convRates[c];
-      });
-      convRatesFetched = true;
-      recalcConv();
-      renderConverter();
+    .then(function(data){ Object.keys(data.rates||{}).forEach(function(c){ convRates[c]=data.rates[c]; }); })
+    .catch(function(){})
+    .then(function(){
+      // Second live source — fills in whatever Frankfurter doesn't cover (PEN, VND, TWD, ...)
+      return fetch('https://open.er-api.com/v6/latest/EUR').then(function(r){ return r.json(); });
     })
-    .catch(function(){
-      // Frankfurter unavailable — seed rateCache from fallback-seeded convRates
-      Object.keys(convRates).forEach(function(c){
-        if(c !== 'EUR' && convRates[c]) rateCache[c] = 1 / convRates[c];
-      });
-      convRatesFetched = true;
-      recalcConv();
-      renderConverter();
-    });
+    .then(function(data){
+      if(data && data.result === 'success' && data.rates){
+        erApiRates = data.rates; erApiFetchedAt = Date.now();
+        Object.keys(data.rates).forEach(function(c){ if(convRates[c] === undefined) convRates[c] = data.rates[c]; });
+      }
+    })
+    .catch(function(){})
+    .then(finish);
 }
 
 function recalcConv(){
