@@ -149,90 +149,37 @@ function openSettings(){
 // Unlike fetchRate(), this never guesses: a date/currency it can't resolve is
 // reported back as unresolved rather than silently priced with a fallback
 // number, which is the exact failure mode this whole fix exists to get away
-// from. Frankfurter's dated endpoint has no PEN data at all (confirmed live —
-// it isn't an ECB currency), so PEN is routed through Peru's own central
-// bank (BCRP) instead, cross-converted through Frankfurter's historical
-// USD/EUR rate for the same date. Other currencies still go through
-// Frankfurter directly.
+// from. Frankfurter's dated endpoint only has ECB currencies, so anything
+// else falls through to fawazahmed0/currency-api (see fetchNonEcbRate below)
+// — the same source Grok's own integration uses for non-ECB currencies,
+// so a record priced by either system lands on (within ~0.3%, confirmed by
+// cross-checking several dates) the same rate.
 function fetchHistoricalRate(currency, dateStr, cb){
   if(currency === 'EUR'){ cb(1); return; }
-  if(currency === 'PEN'){ fetchHistoricalPenRate(dateStr, cb); return; }
   fetch('https://api.frankfurter.dev/v1/'+dateStr+'?from='+currency+'&to=EUR')
     .then(function(r){ return r.json(); })
     .then(function(data){
       var rate = data.rates && data.rates.EUR ? data.rates.EUR : null;
       if(rate && rate > 0){ cb(rate); return; }
-      fetchHistoricalRateV2(currency, dateStr, cb);
+      fetchNonEcbRate(currency, dateStr, cb);
     })
-    .catch(function(){ fetchHistoricalRateV2(currency, dateStr, cb); });
+    .catch(function(){ fetchNonEcbRate(currency, dateStr, cb); });
 }
 
-// BCRP's own backend sometimes appends an HTML debug notice after the JSON
-// body (a PHP notice from their get_browser() call — unrelated to our
-// request, happens intermittently regardless of what's sent). Scan for the
-// matching close-brace of the top-level object instead of parsing the whole
-// response, so that trailing junk never breaks this.
-function extractJsonObject(text){
-  var start = text.indexOf('{');
-  if(start < 0) return null;
-  var depth = 0, inStr = false, esc = false;
-  for(var i = start; i < text.length; i++){
-    var c = text[i];
-    if(esc){ esc = false; continue; }
-    if(c === '\\'){ esc = true; continue; }
-    if(c === '"'){ inStr = !inStr; continue; }
-    if(inStr) continue;
-    if(c === '{') depth++;
-    else if(c === '}'){ depth--; if(depth === 0) return text.slice(start, i+1); }
-  }
-  return null;
-}
-
-// BCRP ("Tipo de cambio - TC Interbancario") publishes no rate on
-// weekends/holidays, so this asks for an 8-day trailing window and takes the
-// last entry — the most recent trading day at or before dateStr, same
-// convention Frankfurter itself uses for non-trading dates.
-function fetchBcrpSoles(seriesCode, dateStr, cb){
-  var end = new Date(dateStr+'T12:00:00');
-  var start = new Date(end.getTime() - 8*86400000);
-  function fmt(d){ return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate()); }
-  fetch('https://estadisticas.bcrp.gob.pe/estadisticas/series/api/'+seriesCode+'/json/'+fmt(start)+'/'+fmt(end)+'/esp')
-    .then(function(r){ return r.text(); })
-    .then(function(text){
-      var json = extractJsonObject(text);
-      var data = json ? JSON.parse(json) : null;
-      var periods = (data && data.periods) || [];
-      // BCRP lists a holiday's date with a literal "n.d." placeholder rather
-      // than omitting it, so the true latest trading day isn't always the
-      // last array entry — walk back to the last one that actually parses.
-      for(var i = periods.length - 1; i >= 0; i--){
-        var v = parseFloat(periods[i].values[0]);
-        if(v > 0){ cb(v); return; }
-      }
-      cb(null);
-    })
-    .catch(function(){ cb(null); });
-}
-
-function fetchHistoricalPenRate(dateStr, cb){
-  Promise.all([
-    new Promise(function(res){ fetchBcrpSoles('PD04637PD', dateStr, res); }), // interbancario compra
-    new Promise(function(res){ fetchBcrpSoles('PD04638PD', dateStr, res); }), // interbancario venta
-    fetch('https://api.frankfurter.dev/v1/'+dateStr+'?from=USD&to=EUR').then(function(r){ return r.json(); }).catch(function(){ return null; })
-  ]).then(function(results){
-    var compra = results[0], venta = results[1];
-    var eurPerUsd = results[2] && results[2].rates && results[2].rates.EUR;
-    if(!compra || !venta || !eurPerUsd){ cb(null); return; }
-    var penPerUsd = (compra + venta) / 2;
-    cb(eurPerUsd / penPerUsd);
-  }).catch(function(){ cb(null); });
-}
-
-function fetchHistoricalRateV2(currency, dateStr, cb){
-  fetch('https://api.frankfurter.dev/v2/rates?date='+dateStr+'&base='+currency+'&symbols=EUR')
+// fawazahmed0/currency-api (served via jsdelivr, keyless, no rate limit):
+// daily mid-market rates for 200+ currencies, including every non-ECB one
+// (PEN, VND, TWD, KWD, BHD, MNT, GEL, COP, CLP...), as a direct EUR quote —
+// no cross-conversion needed. Published once per calendar day, every day
+// (confirmed live: weekend/holiday dates return data, unlike BCRP), keyed
+// by date in the npm package version. This is also Grok's own source for
+// these currencies, picked deliberately so both systems price a given
+// currency+date the same way.
+function fetchNonEcbRate(currency, dateStr, cb){
+  var cur = currency.toLowerCase();
+  fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@'+dateStr+'/v1/currencies/'+cur+'.json')
     .then(function(r){ return r.json(); })
     .then(function(data){
-      var rate = data.rates && data.rates.EUR ? data.rates.EUR : null;
+      var rate = data && data[cur] && data[cur].eur;
       cb(rate && rate > 0 ? rate : null);
     })
     .catch(function(){ cb(null); });
@@ -680,8 +627,9 @@ var rateCache = {};
 // permanently and drift for months uninspected (this is how PEN went wrong —
 // it has no ECB rate, so every PEN expense was silently priced off a number
 // last touched 2026-08-13). fetchRate() now tries a second live source
-// (open.er-api.com, below) for exactly those currencies before ever reaching
-// this table — it's only hit if BOTH live calls fail, i.e. genuinely offline.
+// (fawazahmed0/currency-api, below — the same one Grok's integration uses)
+// for exactly those currencies before ever reaching this table — it's only
+// hit if BOTH live calls fail, i.e. genuinely offline.
 var RATE_FALLBACK = {
   USD:0.8662,   GBP:1.1715,   JPY:0.005445, KRW:0.000611,
   CNY:0.1285,   MXN:0.05077,  CAD:0.6220,   AUD:0.6125,
@@ -705,25 +653,28 @@ var RATE_FALLBACK = {
 var USD_PEGS = { AED:3.6725, SAR:3.75, QAR:3.64, BHD:0.376 };
 
 // Second live source, used for whatever Frankfurter doesn't cover (PEN, VND,
-// TWD, KWD, BHD, MNT, GEL, COP, CLP, ...). Keyless, ~160 currencies, updated
-// daily. One request returns every currency, so it's fetched once per session
-// and reused rather than refetched per currency.
-var erApiRates = null;
-var erApiFetchedAt = 0;
-function fetchErApiRate(currency, cb){
+// TWD, KWD, BHD, MNT, GEL, COP, CLP, ...) — fawazahmed0/currency-api, the
+// same one Grok's own integration uses for these currencies, so a live rate
+// fetched here and one fetched there land on the same number. One request
+// returns every currency, so it's fetched once per session and reused rather
+// than refetched per currency.
+var liveRatesTable = null;
+var liveRatesFetchedAt = 0;
+function fetchLiveNonEcbRate(currency, cb){
   var FRESH_MS = 6 * 60 * 60 * 1000;
-  if(erApiRates && (Date.now() - erApiFetchedAt) < FRESH_MS){
-    var cached = erApiRates[currency];
+  var cur = currency.toLowerCase();
+  if(liveRatesTable && (Date.now() - liveRatesFetchedAt) < FRESH_MS){
+    var cached = liveRatesTable[cur];
     cb(cached ? 1/cached : null);
     return;
   }
-  fetch('https://open.er-api.com/v6/latest/EUR')
+  fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/eur.json')
     .then(function(r){ return r.json(); })
     .then(function(data){
-      if(data.result !== 'success' || !data.rates){ cb(null); return; }
-      erApiRates = data.rates;
-      erApiFetchedAt = Date.now();
-      var rate = erApiRates[currency];
+      if(!data || !data.eur){ cb(null); return; }
+      liveRatesTable = data.eur;
+      liveRatesFetchedAt = Date.now();
+      var rate = liveRatesTable[cur];
       cb(rate ? 1/rate : null);
     })
     .catch(function(){ cb(null); });
@@ -743,8 +694,8 @@ function fetchRate(currency, cb){
     });
     return;
   }
-  function tryErApi(){
-    fetchErApiRate(currency, function(r2){
+  function tryLiveFallback(){
+    fetchLiveNonEcbRate(currency, function(r2){
       if(r2 && r2 > 0){ rateCache[currency] = r2; cb(r2); }
       else cb(RATE_FALLBACK[currency] || 1);
     });
@@ -754,9 +705,9 @@ function fetchRate(currency, cb){
     .then(function(data){
       var rate = data.rates && data.rates.EUR ? data.rates.EUR : null;
       if(rate && rate > 0){ rateCache[currency] = rate; cb(rate); }
-      else { tryErApi(); }
+      else { tryLiveFallback(); }
     })
-    .catch(tryErApi);
+    .catch(tryLiveFallback);
 }
 
 // ── TRIP MANAGEMENT ──────────────────────────────────────
@@ -1335,12 +1286,15 @@ function fetchConvRates(){
     .catch(function(){})
     .then(function(){
       // Second live source — fills in whatever Frankfurter doesn't cover (PEN, VND, TWD, ...)
-      return fetch('https://open.er-api.com/v6/latest/EUR').then(function(r){ return r.json(); });
+      return fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/eur.json').then(function(r){ return r.json(); });
     })
     .then(function(data){
-      if(data && data.result === 'success' && data.rates){
-        erApiRates = data.rates; erApiFetchedAt = Date.now();
-        Object.keys(data.rates).forEach(function(c){ if(convRates[c] === undefined) convRates[c] = data.rates[c]; });
+      if(data && data.eur){
+        liveRatesTable = data.eur; liveRatesFetchedAt = Date.now();
+        Object.keys(data.eur).forEach(function(c){
+          var code = c.toUpperCase();
+          if(convRates[code] === undefined) convRates[code] = data.eur[c];
+        });
       }
     })
     .catch(function(){})
